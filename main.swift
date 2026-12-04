@@ -89,7 +89,7 @@ func openCamera() -> Bool {
 }
 
 // ---- AVFoundation stream ----------------------------------------------------
-struct Metrics { let median: Double, clip: Double, near: Double }
+struct Metrics { let median: Double, clip: Double, near: Double, faceRB: Double }
 final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // captureOutput runs on the delegate queue while the watch loop polls these
     // fields from the main thread. Unsynchronized access tore `lastFrameAt`
@@ -150,7 +150,7 @@ final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     static func measure(_ pb: CVPixelBuffer) -> Metrics {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pb) else { return Metrics(median: 0, clip: 0, near: 0) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return Metrics(median: 0, clip: 0, near: 0, faceRB: 0) }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         let bpr = CVPixelBufferGetBytesPerRow(pb)
         let x0 = Int(Double(w) * 0.2), x1 = Int(Double(w) * 0.8)
@@ -159,6 +159,7 @@ final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let fy0 = Int(Double(h) * 0.2), fy1 = Int(Double(h) * 0.6)
         var hist = [Int](repeating: 0, count: 64)
         var total = 0, faceClip = 0, faceTotal = 0
+        var faceR = 0.0, faceB = 0.0, faceValid = 0
         let ptr = base.assumingMemoryBound(to: UInt8.self)
         var y = y0
         while y < y1 {
@@ -173,19 +174,27 @@ final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 if x >= fx0 && x < fx1 && y >= fy0 && y < fy1 {
                     faceTotal += 1
                     if luma >= 0.985 { faceClip += 1 } // blown pixel on the face
+                    // chroma mean over usable face pixels only: blown pixels are
+                    // neutral white, near-black pixels are noise — both would fake
+                    // a gray drift for the skin AWB loop
+                    if luma >= 0.10 && luma < 0.93 {
+                        faceR += r; faceB += b; faceValid += 1
+                    }
                 }
                 x += 8
             }
             y += 8
         }
-        guard total > 0 else { return Metrics(median: 0, clip: 0, near: 0) }
+        guard total > 0 else { return Metrics(median: 0, clip: 0, near: 0, faceRB: 0) }
         var acc = 0, medBin = 0
         for i in 0..<64 { acc += hist[i]; if acc * 2 >= total { medBin = i; break } }
         var near = 0
         for i in 0..<64 where Double(i + 1) / 64.0 >= 0.93 { near += hist[i] }
+        let faceRB = faceValid > 30 && faceB > 1 ? faceR / faceB : 0
         return Metrics(median: Double(medBin) / 64.0,
                        clip: Double(faceClip) / Double(max(faceTotal, 1)),
-                       near: Double(near) / Double(total))
+                       near: Double(near) / Double(total),
+                       faceRB: faceRB)
     }
 }
 
@@ -458,7 +467,9 @@ func cmdWatch(_ rest: ArraySlice<String>) {
     var target = 0.5
     var duration = 0.0
     var verbose = false
-    var wbAuto = 1
+    var wbMode = "skin"    // skin = software AWB | fixed K | camera = firmware auto | leave = untouched
+    var wbTemp: Int? = nil // fixed Kelvin (--wb K); also holds the current temp in skin mode
+    var wbTarget = 1.75    // face R/B target — calibrated 2026-12-04 at 4600K, lamps, med 0.22 (frames read 1.74-1.77)
     var healInterval = 60.0
     var startGain = 100
 
@@ -473,7 +484,15 @@ func cmdWatch(_ rest: ArraySlice<String>) {
         case "--start-gain": startGain = val().flatMap { Int($0) } ?? startGain
         case "--target": target = val().flatMap { Double($0) } ?? target
         case "--duration": duration = val().flatMap { Double($0) } ?? duration
-        case "--wbauto": wbAuto = val() == "off" ? 0 : 1
+        case "--wb":
+            let v = val() ?? "skin"
+            if v == "camera" { wbMode = "camera" }
+            else if v == "leave" { wbMode = "leave" }
+            else if v == "skin" { wbMode = "skin" }
+            else if let k = Int(v), k > 0 { wbMode = "fixed"; wbTemp = k }
+            else { print("note: --wb \(v) not understood — using skin auto-WB") }
+        case "--wbauto": wbMode = val() == "off" ? "leave" : "camera" // legacy alias
+        case "--wb-target": wbTarget = val().flatMap { Double($0) } ?? wbTarget
         case "--heal-interval": healInterval = val().flatMap { Double($0) } ?? healInterval
         case "--verbose": verbose = true
         default: break
@@ -490,6 +509,8 @@ func cmdWatch(_ rest: ArraySlice<String>) {
     let camMin = uvcGet(exposureCtl, GET_MIN) ?? 3
     let camMax = uvcGet(exposureCtl, GET_MAX) ?? 2047
     let gainMax = clampToRange(gainCtl, gainCap)
+    let wbAutoCtl = Ctl(UNIT_PU, PU_WB_AUTO, 1, "WB auto")
+    let wbTempCtl = Ctl(UNIT_PU, PU_WB_TEMP, 2, "WB temperature")
 
     var shutter = min(max(startShutter, camMin), camMax)
     var gain = startGain
@@ -497,7 +518,14 @@ func cmdWatch(_ rest: ArraySlice<String>) {
     var lastHeal = Date()
     let start = Date()
 
-    print("watch: mode=\(mode) target=\(target) shutter=[\(camMin)..\(min(shutterCap, camMax))] gainCap=\(gainMax) — Ctrl+C to stop")
+    let wbDesc: String
+    switch wbMode {
+    case "skin": wbDesc = "skin auto-WB (face R/B → \(wbTarget))"
+    case "camera": wbDesc = "camera auto"
+    case "leave": wbDesc = "untouched"
+    default: wbDesc = "\(wbTemp ?? 0)K fixed"
+    }
+    print("watch: mode=\(mode) target=\(target) shutter=[\(camMin)..\(min(shutterCap, camMax))] gainCap=\(gainMax) wb=\(wbDesc) — Ctrl+C to stop")
 
     // initial configuration
     if mode == "shutterpri" {
@@ -513,12 +541,24 @@ func cmdWatch(_ rest: ArraySlice<String>) {
         _ = uvcApply(exposureCtl, shutter)
         _ = uvcApply(gainCtl, gain)
     }
-    _ = uvcApply(Ctl(UNIT_PU, PU_WB_AUTO, 1, "WB auto"), wbAuto, quiet: true)
+    // firmware rejects WB-temp SET unless wbauto is off, so order matters
+    switch wbMode {
+    case "camera":
+        _ = uvcApply(wbAutoCtl, 1, quiet: true)
+    case "leave":
+        break
+    default:
+        _ = uvcApply(wbAutoCtl, 0, quiet: true)
+        let k0 = clampToRange(wbTempCtl, wbTemp ?? 4600) // skin mode starts from the calibrated all-round K
+        wbTemp = k0
+        _ = uvcApply(wbTempCtl, k0)
+    }
 
     var lastSample = Date.distantPast
     var tick = 0
     var lastMsg = ""
     var lastClipReact = Date.distantPast
+    var lastWBChange = Date.distantPast
     var writeFailures = 0             // consecutive failed control writes → back off
     var clipClearedSince: Date? = nil // clip hysteresis: face clearly un-clipped since
     var lastStallLogged = Date.distantPast
@@ -582,7 +622,13 @@ func cmdWatch(_ rest: ArraySlice<String>) {
         if Date().timeIntervalSince(lastHeal) > healInterval { // self-heal vs Logi Options+
             lastHeal = Date()
             _ = aeModeSet(1)
-            _ = uvcApply(Ctl(UNIT_PU, PU_WB_AUTO, 1, "WB auto"), wbAuto, quiet: true)
+            switch wbMode {
+            case "camera": _ = uvcApply(wbAutoCtl, 1, quiet: true)
+            case "leave": break
+            default:
+                _ = uvcApply(wbAutoCtl, 0, quiet: true)
+                if let k = wbTemp { _ = uvcApply(wbTempCtl, k, quiet: true) }
+            }
         }
         if Date().timeIntervalSince(lastSample) < 0.4 { usleep(20000); continue }
         lastSample = Date()
@@ -603,6 +649,29 @@ func cmdWatch(_ rest: ArraySlice<String>) {
             clipClearedSince = nil
         }
         let exposureUpAllowed = clipClearedSince.map { Date().timeIntervalSince($0) > 2.0 } ?? false
+        // skin auto-WB: hold the face R/B ratio at the calibrated target so skin
+        // tone survives daylight drift and lamp toggling. R/B is invariant to
+        // gain/shutter changes, so only color casts move it. Deadband + slow
+        // cadence keep it from hunting; skipped while clipped or dark — in dim
+        // frames the blue channel starves and R/B inflates (2026-12-04: 4.8 at
+        // med 0.09), so only values near the target band are trusted. Raising
+        // the Kelvin setting warms the image: a too-warm face steps K down.
+        if wbMode == "skin", m.clip < 0.02, m.median > 0.25,
+           m.faceRB > wbTarget * 0.55, m.faceRB < wbTarget * 1.9,
+           Date().timeIntervalSince(lastWBChange) > 3.0 {
+            let err = log(m.faceRB / wbTarget)
+            if abs(err) > 0.05, let cur = wbTemp {
+                let step = abs(err) > 0.12 ? 400 : 200
+                let ns = clampToRange(wbTempCtl, err > 0 ? cur - step : cur + step)
+                if ns != cur, uvcApply(wbTempCtl, ns, quiet: true) {
+                    wbTemp = ns
+                    lastWBChange = Date()
+                    print(String(format: "[%@] wb %d→%dK (face R/B %.2f vs %.2f, face %@)",
+                                 DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium),
+                                 cur, ns, m.faceRB, wbTarget, err > 0 ? "too warm" : "too blue"))
+                }
+            }
+        }
         guard clipped || tooBright || tooDark || verbose else { continue }
         let recentlyClipped = Date().timeIntervalSince(lastClipReact) < 6
         let cooldown = clipped ? 0.8 : (wayTooDark ? 0.8 : recentlyClipped ? 2.2 : 1.5)
@@ -683,7 +752,7 @@ if idx < args.count, args[idx] == "--stream" { withStream = true; idx += 1 }
 guard idx < args.count else {
     print("usage: streamcam-ctl [--stream] <list|probe|status|apply [opts]|watch [opts]>\n" +
           "  apply opts: --aemode manual|auto|shutter|aperture --shutter 1/60 --gain N --wbauto on|off --wb K --backlight N --aepriority N --powerline N\n" +
-          "  watch opts: --mode shutterpri|manual --shutter 1/60 --shutter-cap 1/30 --gain-cap 180 --target 0.5 --duration SEC --verbose")
+          "  watch opts: --mode shutterpri|manual --shutter 1/60 --shutter-cap 1/30 --gain-cap 180 --target 0.5 --wb skin|K|camera|leave --wb-target RB --duration SEC --verbose")
     exit(2)
 }
 
@@ -711,7 +780,7 @@ case "frames": // passively print stream metrics every second (debug)
     for i in 0..<Int(secs) {
         Thread.sleep(forTimeInterval: 1)
         if let m = cam.sink.latest {
-            print(String(format: "t=%ds med=%.3f clip=%.3f near=%.3f", i, m.median, m.clip, m.near))
+            print(String(format: "t=%ds med=%.3f clip=%.3f near=%.3f faceRB=%.2f", i, m.median, m.clip, m.near, m.faceRB))
         } else { print("t=\(i)s no metrics yet") }
     }
     cam.stop()

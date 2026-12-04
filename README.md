@@ -18,7 +18,10 @@ balance on auto (something Logi Options+ refuses to do in manual mode).
 - drives the **gain (ISO)** up/down so the frame brightness sits at the target,
 - **protects your face from blowing out**: if >1% of face pixels are clipped
   (≥252/255) it darkens immediately, faster than it ever brightens,
-- leaves **white balance on auto**,
+- **keeps skin tone natural in software**: holds the face R/B color ratio at a
+  calibrated target, so daylight drift and lamp toggling don't shift your color
+  (`--wb skin` is the default; `--wb 6500` pins a fixed Kelvin, `--wb camera`
+  uses firmware auto, `--wb leave` touches nothing),
 - re-asserts the mode every 60 s in case Logi Options+ touches the camera,
 - survives a wedged camera: restarts the stalled stream, and if the USB device
   itself wedges (stalled control pipe / dropped off the bus) resets and
@@ -27,13 +30,19 @@ balance on auto (something Logi Options+ refuses to do in manual mode).
 Tune it: `--shutter 1/60`, `--shutter-cap 1/15` (allow slower shutter in the dark),
 `--gain-cap 248`, `--target 0.5` (0–1 frame brightness), `--duration <sec>`.
 
+The skin target is calibrated (2026-12-04, 4600 K). If your setup changes: tune
+`--wb K` until skin looks right, read `faceRB` from a `frames` line with
+`med >= 0.3`, and pass it via `--wb-target` (or edit the default in main.swift).
+The firmware only accepts a WB-temperature write while its own WB-auto is off,
+which `watch` handles for you.
+
 ## Other commands
 
 ```
 ./streamcam-ctl list                    # UVC cameras
 ./streamcam-ctl probe [--stream]        # capabilities + ranges of every control
 ./streamcam-ctl status [--stream]       # current values
-./streamcam-ctl frames 10               # print frame brightness metrics (debug)
+./streamcam-ctl frames 10               # frame brightness + face R/B metrics (debug)
 ./streamcam-ctl hold 30                 # open a stream and hold it (for lab tools)
 ./streamcam-ctl apply [--aemode manual|logi] [--shutter 1/60] [--gain N]
                         [--wbauto on|off] [--wb 4600] [--backlight N] ...
