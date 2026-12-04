@@ -10,6 +10,10 @@ typedef struct { char name[128]; int vid, pid; unsigned location; } uvc_info;
 
 int uvc_scan_list(uvc_info *out, int max);
 int uvc_open(unsigned location); /* 0 = first UVC camera */
+/* USB-level recovery of a wedged camera; both drop the open handle — the
+ * caller must uvc_open() again. 0 on success. */
+int uvc_reset_device(void);   /* device reset (clears a stalled control pipe) */
+int uvc_reenumerate(void);    /* software replug (re-enumerate the device) */
 const char *uvc_name(void);
 int uvc_vid(void);
 int uvc_pid(void);
