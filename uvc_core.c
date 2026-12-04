@@ -11,12 +11,15 @@
 
 typedef struct { UInt8 vcIf, unitId[2]; UInt32 controls[2]; } layout;
 
-static IOUSBDeviceInterface **dev;
+/* v3.2.0 interface: adds ResetDevice/USBDeviceReEnumerate, needed to recover a
+ * wedged camera (control pipe stalled / dropped off the bus). Older interface
+ * versions append to the vtable, so all v1.8 calls stay valid. */
+static IOUSBDeviceInterface320 **dev;
 static layout lay;
 static uvc_info info;
 
 /* find the Video Control interface, camera terminal and processing unit */
-static int parse(IOUSBDeviceInterface **d, layout *l) {
+static int parse(IOUSBDeviceInterface320 **d, layout *l) {
     IOUSBConfigurationDescriptorPtr cfg;
     if ((*d)->GetConfigurationDescriptorPtr(d, 0, &cfg)) return 0;
     UInt8 *p = (UInt8 *)cfg, *end = p + USBToHostWord(cfg->wTotalLength);
@@ -49,10 +52,10 @@ static int scan(uvc_info *list, int max, int open, unsigned want) {
     while ((svc = IOIteratorNext(it))) {
         IOCFPlugInInterface **plug;
         SInt32 score;
-        IOUSBDeviceInterface **d = NULL;
+        IOUSBDeviceInterface320 **d = NULL;
         if (!IOCreatePlugInInterfaceForService(svc, kIOUSBDeviceUserClientTypeID,
                                                kIOCFPlugInInterfaceID, &plug, &score)) {
-            (*plug)->QueryInterface(plug, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID), (LPVOID *)&d);
+            (*plug)->QueryInterface(plug, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID320), (LPVOID *)&d);
             IODestroyPlugInInterface(plug);
         }
         layout l;
@@ -88,6 +91,25 @@ int uvc_open(unsigned location) {
 const char *uvc_name(void) { return info.name; }
 int uvc_vid(void) { return info.vid; }
 int uvc_pid(void) { return info.pid; }
+
+/* A wedged StreamCam never recovers from a session rebuild: the control pipe
+ * stalls (kIOUSBPipeStalled) and the device can drop off the bus entirely
+ * (kIOReturnNotAttached) — 2026-11-20 logged 3 days of failed restarts. Only a
+ * device-level reset or re-enumeration ("software replug") clears that; both
+ * change the device identity, so the caller must uvc_open() again afterward. */
+int uvc_reset_device(void) {
+    if (!dev) return kIOReturnNotOpen;
+    IOReturn e = (*dev)->ResetDevice(dev);
+    (*dev)->Release(dev); dev = NULL;
+    return (int)e;
+}
+
+int uvc_reenumerate(void) {
+    if (!dev) return kIOReturnNotOpen;
+    IOReturn e = (*dev)->USBDeviceReEnumerate(dev, 0);
+    (*dev)->Release(dev); dev = NULL;
+    return (int)e;
+}
 
 /* Control transfers need explicit timeouts: a plain DeviceRequest on a wedged
  * camera (USB stall after sleep/wake) can block the caller for minutes at a

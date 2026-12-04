@@ -19,7 +19,10 @@ balance on auto (something Logi Options+ refuses to do in manual mode).
 - **protects your face from blowing out**: if >1% of face pixels are clipped
   (≥252/255) it darkens immediately, faster than it ever brightens,
 - leaves **white balance on auto**,
-- re-asserts the mode every 60 s in case Logi Options+ touches the camera.
+- re-asserts the mode every 60 s in case Logi Options+ touches the camera,
+- survives a wedged camera: restarts the stalled stream, and if the USB device
+  itself wedges (stalled control pipe / dropped off the bus) resets and
+  re-enumerates it — a software replug — instead of retrying forever.
 
 Tune it: `--shutter 1/60`, `--shutter-cap 1/15` (allow slower shutter in the dark),
 `--gain-cap 248`, `--target 0.5` (0–1 frame brightness), `--duration <sec>`.

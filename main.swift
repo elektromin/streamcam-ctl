@@ -91,17 +91,29 @@ func openCamera() -> Bool {
 // ---- AVFoundation stream ----------------------------------------------------
 struct Metrics { let median: Double, clip: Double, near: Double }
 final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    var frameCount = 0
-    var latest: Metrics?
+    // captureOutput runs on the delegate queue while the watch loop polls these
+    // fields from the main thread. Unsynchronized access tore `lastFrameAt`
+    // reads and fired the stall watchdog against a HEALTHY camera
+    // (2026-11-18: frameAge 2277 s while heal lines prove frames were flowing).
+    private let lock = NSLock()
+    private var _frameCount = 0
+    private var _latest: Metrics?
+    private var _lastFrameAt = Date() // heartbeat — used by the watch-loop stall watchdog
+
+    var frameCount: Int { lock.lock(); defer { lock.unlock() }; return _frameCount }
+    var latest: Metrics? { lock.lock(); defer { lock.unlock() }; return _latest }
+    var lastFrameAt: Date { lock.lock(); defer { lock.unlock() }; return _lastFrameAt }
     let gotFirst = DispatchSemaphore(value: 0)
     var everyN = 10
-    var lastFrameAt = Date() // heartbeat — used by the watch-loop stall watchdog
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        frameCount += 1
-        lastFrameAt = Date()
-        let isSample = frameCount % everyN == 0
-        if frameCount == 1, let pb0 = CMSampleBufferGetImageBuffer(sampleBuffer), getenv("SC_DEBUG") != nil {
+        lock.lock()
+        _frameCount += 1
+        _lastFrameAt = Date()
+        let n = _frameCount
+        lock.unlock()
+        let isSample = n % everyN == 0
+        if n == 1, let pb0 = CMSampleBufferGetImageBuffer(sampleBuffer), getenv("SC_DEBUG") != nil {
             let fcc = CVPixelBufferGetPixelFormatType(pb0)
             let s = String(format: "%c%c%c%c", (fcc >> 24) & 0xff, (fcc >> 16) & 0xff, (fcc >> 8) & 0xff, fcc & 0xff)
             var hex = ""
@@ -115,7 +127,8 @@ final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         guard isSample, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         gotFirst.signal()
-        latest = Self.measure(pb)
+        let m = Self.measure(pb)
+        lock.lock(); _latest = m; lock.unlock()
         if getenv("SC_DEBUG") != nil {
             var hex = ""
             CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -128,8 +141,7 @@ final class FrameSink: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 hex += " mid=" + midhex
             }
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-            let m = latest!
-            print("[sample#\(frameCount)] med=\(String(format: "%.3f", m.median)) clip=\(String(format: "%.3f", m.clip)) bytes=\(hex)")
+            print("[sample#\(n)] med=\(String(format: "%.3f", m.median)) clip=\(String(format: "%.3f", m.clip)) bytes=\(hex)")
         }
     }
 
@@ -205,6 +217,15 @@ final class CameraStream {
     let queue = DispatchQueue(label: "camframes")
     var started = false
 
+    /// stopRunning/startRunning block until done; on a wedged camera they can
+    /// block for many minutes (2026-11-17: a 9-minute total-silence hole).
+    /// Run them off-thread and bound the wait; a timed-out thread is abandoned.
+    private func boundedCall(_ seconds: Double, _ body: @escaping () -> Void) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { body(); sem.signal() }
+        return sem.wait(timeout: .now() + seconds) == .success
+    }
+
     func start() -> Bool {
         guard cameraPermission() else {
             fputs("no camera permission. Grant it to your terminal app (System Settings → Privacy & Security → Camera), then retry.\n", stderr)
@@ -234,7 +255,10 @@ final class CameraStream {
             guard session.canAddOutput(out) else { throw NSError(domain: "cam", code: 2) }
             session.addOutput(out)
             session.commitConfiguration()
-            session.startRunning()
+            guard boundedCall(20, { self.session.startRunning() }) else {
+                fputs("startRunning did not return within 20 s (wedged camera?)\n", stderr)
+                return false
+            }
             started = true
             if sink.gotFirst.wait(timeout: .now() + 5) == .timedOut {
                 fputs("no frames arrived within 5 s\n", stderr)
@@ -249,7 +273,12 @@ final class CameraStream {
     }
 
     func stop() {
-        if started { session.stopRunning(); started = false }
+        if started {
+            started = false
+            if !boundedCall(10, { self.session.stopRunning() }) {
+                fputs("⚠ stopRunning did not return within 10 s (wedged camera) — abandoning it\n", stderr)
+            }
+        }
     }
 
     /// Rebuild the session after the camera wedges/resets (USB trouble, sleep/wake).
@@ -285,7 +314,12 @@ func uvcApply(_ c: Ctl, _ v0: Int, quiet: Bool = false) -> Bool {
         // renders 0xe000404f as the baffling "0x-1fffbfb1" (and Int(e) == 0xe000404f
         // never matched, so the hint never showed).
         let u = UInt32(bitPattern: e)
-        let hint = u == 0xe000404f ? " (USB transaction timeout — camera control pipe wedged)" : ""
+        let hint: String
+        switch u {
+        case 0xe000404f: hint = " (USB control pipe stalled — needs device reset/replug)"
+        case 0xe00002c0, 0xe00002c2, 0xe00002d9: hint = " (camera not responding on USB — dropped off the bus?)"
+        default: hint = ""
+        }
         print("✗ \(c.label): SET 0x\(String(u, radix: 16))\(hint)")
         return false
     }
@@ -489,6 +523,25 @@ func cmdWatch(_ rest: ArraySlice<String>) {
     var clipClearedSince: Date? = nil // clip hysteresis: face clearly un-clipped since
     var lastStallLogged = Date.distantPast
     var lastRestartAt = Date.distantPast
+    var restartAttempts = 0
+
+    // USB-level recovery for a camera the session restart can't revive.
+    func recoverUSB(reenumerate: Bool) {
+        cam.stop() // drop AVFoundation's claim so the device can be torn down
+        let e = reenumerate ? uvc_reenumerate() : uvc_reset_device()
+        print(reenumerate ? "⚠ re-enumerating the USB device (software replug)…" : "⚠ resetting the USB device…")
+        if e != 0 {
+            print("✗ USB \(reenumerate ? "re-enumeration" : "reset") failed: 0x\(String(UInt32(bitPattern: e), radix: 16)) — unplug and replug the camera")
+            return
+        }
+        Thread.sleep(forTimeInterval: reenumerate ? 3 : 2) // device re-probes
+        var opened = false
+        for _ in 0..<10 where !opened {
+            opened = uvc_open(0) != 0
+            if !opened { Thread.sleep(forTimeInterval: 1) }
+        }
+        print(opened ? "✓ UVC control handle re-opened" : "✗ camera not back on the bus yet")
+    }
 
     while true {
         if duration > 0, Date().timeIntervalSince(start) > duration {
@@ -497,26 +550,39 @@ func cmdWatch(_ rest: ArraySlice<String>) {
             cam.stop()
             exit(0)
         }
+        // frame-stall watchdog: the capture session dies silently when the camera
+        // wedges (USB trouble, sleep/wake). Checked BEFORE the heal: a wedged
+        // camera answers nothing, so heal writes would only add ✗-spam on top of
+        // the stall (2026-12-01/03: 200+ "✗ AE mode" lines while dead).
+        let frameAge = Date().timeIntervalSince(cam.sink.lastFrameAt)
+        if frameAge > 10 {
+            if Date().timeIntervalSince(lastStallLogged) > 30 {
+                lastStallLogged = Date()
+                print("⚠ no frames for \(Int(frameAge))s — capture session stalled (camera reset or USB trouble)")
+            }
+            if Date().timeIntervalSince(lastRestartAt) > 15 {
+                lastRestartAt = Date()
+                restartAttempts += 1
+                // Rebuilding the AVCaptureSession recovers a dead stream but never
+                // a wedged DEVICE — 2026-11-20 logged 3 days of failed restarts.
+                // After a few tries, go after the USB layer itself.
+                if restartAttempts == 4 { recoverUSB(reenumerate: false) }
+                if restartAttempts == 10 || (restartAttempts > 10 && restartAttempts % 10 == 0) { recoverUSB(reenumerate: true) }
+                if cam.restart() {
+                    restartAttempts = 0
+                    print("✓ capture session restarted")
+                } else {
+                    print("✗ capture session restart failed (attempt #\(restartAttempts))" +
+                          (restartAttempts >= 10 ? " — unplug and replug the camera" : ""))
+                }
+            }
+            usleep(500000)
+            continue
+        }
         if Date().timeIntervalSince(lastHeal) > healInterval { // self-heal vs Logi Options+
             lastHeal = Date()
             _ = aeModeSet(1)
             _ = uvcApply(Ctl(UNIT_PU, PU_WB_AUTO, 1, "WB auto"), wbAuto, quiet: true)
-        }
-        // frame-stall watchdog: the capture session dies silently when the camera
-        // resets (USB trouble, sleep/wake) — this used to degrade into an hour of
-        // heal-only logging with no telemetry (2026-11-16, 13:36→15:01).
-        let frameAge = Date().timeIntervalSince(cam.sink.lastFrameAt)
-        if frameAge > 10 {
-            if Date().timeIntervalSince(lastStallLogged) > 10 {
-                lastStallLogged = Date()
-                print("⚠ no frames for \(Int(frameAge))s — capture session stalled (camera reset or USB trouble), restarting it")
-            }
-            if Date().timeIntervalSince(lastRestartAt) > 5 {
-                lastRestartAt = Date()
-                print(cam.restart() ? "✓ capture session restarted" : "✗ capture session restart failed — retrying (is the camera plugged in?)")
-            }
-            usleep(500000)
-            continue
         }
         if Date().timeIntervalSince(lastSample) < 0.4 { usleep(20000); continue }
         lastSample = Date()
